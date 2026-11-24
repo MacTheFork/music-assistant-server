@@ -143,6 +143,7 @@ class OpenHomePlayer(Player):
         )
         self.trailing_id: int = -1  # negative is sentinel for not assigned
         self.selected_play_source: str = RADIO
+        self.active_source_type = RADIO
         # self._attr_source_list = []
 
     def set_available(self, available: bool) -> None:
@@ -164,12 +165,14 @@ class OpenHomePlayer(Player):
         """
         if self.profile.has_transport_play:
             return True
-        if self.profile.device.has_service(Service.PLAYLIST):
-            svc = self.profile.service(Service.PLAYLIST)
+        # For those devices which do not support Transport service
+        svc = self.profile.device.service_id(ServiceId.PLAYLIST)
+        if svc is not None:
             if svc.has_action(Playlist.PLAY):
                 return True
-        if self.profile.device.has_service(Service.RADIO):
-            svc = self.profile.service(Service.RADIO)
+        # Radio only is unlikely but added just in case.
+        svc = self.profile.device.service_id(ServiceId.RADIO)
+        if svc is not None:
             if svc.has_action(Radio.PLAY):
                 return True
         return False
