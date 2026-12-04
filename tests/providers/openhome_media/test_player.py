@@ -328,6 +328,9 @@ class TestPlayMediaCommand:
         <Source><Visible>false</Visible><Name>CD</Name><Type>Digital</Type><SystemName>TOSLINK1</SystemName></Source>
     </Sources>"""
 
+    # TODO write a test for has_play_media
+    #  test transport, playlist only and radio only (never seen this last one though)
+
     @pytest.mark.asyncio
     async def test_play_media_calls_stop(
         self, player: OpenHomePlayer, mock_ohm_device: OhmDevice

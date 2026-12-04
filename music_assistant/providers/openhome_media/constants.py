@@ -1,11 +1,21 @@
 """Constants for the Linn / OpenHome Media Provider."""
 
 from enum import StrEnum
+from typing import Final
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import CONF_ENTRY_FLOW_MODE
+# from music_assistant.constants import CONF_ENTRY_FLOW_MODE
+CONF_FLOW_MODE: Final[str] = "flow_mode"
+CONF_ENTRY_FLOW_MODE = ConfigEntry(
+    key=CONF_FLOW_MODE,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="protocol_generic",
+    advanced=True,
+    requires_reload=True,
+)
 
 CALLBACK_PATH: str = "/notify_ohm"  # avoid colliding with DLNA default
 

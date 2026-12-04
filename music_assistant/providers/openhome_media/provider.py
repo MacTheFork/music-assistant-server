@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Sequence
 from hashlib import shake_128
@@ -51,6 +52,9 @@ class OpenHomePlayerProvider(PlayerProvider):
             str, str
         ] = {}  # holds lookup table for udn to local player id
 
+        # troubleshooting OpenHome Media
+        logging.getLogger("async_upnp_client").setLevel(logging.WARNING)
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
         return ()
@@ -81,7 +85,7 @@ class OpenHomePlayerProvider(PlayerProvider):
         )
         self._ignored_udns = set()
 
-    async def get_diagnostics(self) -> Sequence[str, SerializableType]:
+    async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""
         now = time.time()
         devices: list[SerializableType] = [
@@ -189,7 +193,7 @@ class OpenHomePlayerProvider(PlayerProvider):
                 enabled = self.mass.config.get(conf_key, True)
                 # ignore disabled players
                 if not enabled:
-                    self.logger.debug("Ignoring disabled player: %s", udn)
+                    # self.logger.debug("Ignoring disabled player: %s", udn)
                     return
 
                 openhome_player = OpenHomePlayer(
