@@ -6,8 +6,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Concatenate
 from urllib.parse import urlparse
 from uuid import UUID
@@ -17,7 +19,7 @@ import defusedxml.ElementTree as DefusedET
 from async_upnp_client.exceptions import (
     UpnpError,
     UpnpResponseError,
-    UpnpActionError,
+    UpnpActionError, UpnpConnectionTimeoutError, UpnpConnectionError,
 )
 from async_upnp_client.profiles.ohmedia import (
     InfoState,
@@ -42,13 +44,15 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerFeature,
     PlayerType,
+    ProtocolRole,
 )
-from music_assistant_models.errors import InvalidCommand, PlayerUnavailableError
+from music_assistant_models.errors import InvalidCommand, PlayerUnavailableError, MusicAssistantError
 from music_assistant_models.player import PlayerSource
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackMethod
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player
+from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.openhome_media.constants import (
     CONF_SELECT_DEVICE_SOURCE,
     CONF_SELECT_DEVICE_SOURCE_KEY,
@@ -71,13 +75,13 @@ if TYPE_CHECKING:
 
 
 def catch_request_errors[OpenHomePlayerT: "OpenHomePlayer", **P, R](
-    func: Callable[Concatenate[OpenHomePlayerT, P], Awaitable[R]],
+        func: Callable[Concatenate[OpenHomePlayerT, P], Awaitable[R]],
 ) -> Callable[Concatenate[OpenHomePlayerT, P], Coroutine[Any, Any, R | None]]:
     """Catch UpnpError errors."""
 
     @functools.wraps(func)
     async def wrapper(
-        self: OpenHomePlayerT, *args: P.args, **kwargs: P.kwargs
+            self: OpenHomePlayerT, *args: P.args, **kwargs: P.kwargs
     ) -> R | None:
         """Catch UpnpError errors and check availability before and after request."""
         self.last_command = time.time()
@@ -87,10 +91,8 @@ def catch_request_errors[OpenHomePlayerT: "OpenHomePlayer", **P, R](
                 func.__name__,
                 self.display_name,
             )
-        if not self.available and func.__name__ not in ("pause", "stop"):
-            self.logger.warning(
-                "Device disappeared when trying to call %s", func.__name__
-            )
+        if not self.available and func.__name__ not in ("pause", "power", "stop"):
+            self.logger.warning("Device disappeared when trying to call %s", func.__name__)
             return None
         try:
             return await func(self, *args, **kwargs)
@@ -105,56 +107,47 @@ def catch_request_errors[OpenHomePlayerT: "OpenHomePlayer", **P, R](
     return wrapper  # type: ignore[return-value]
 
 
-class OpenHomePlayer(Player):
+class OpenHomePlayer(PlayerProtocol):
     """Linn/OpenHome Media Player in Music Assistant."""
 
-    _attr_type = PlayerType.PROTOCOL
+    # TODO might need this to vary depending on hardware or software player
+    _attr_role = ProtocolRole.NATIVE
 
     def __init__(
-        self,
-        provider: OpenHomePlayerProvider,
-        player_id: str,
-        description_url: str,
-        device: OhmDevice | None = None,
+            self,
+            provider: OpenHomePlayerProvider,
+            protocol_id: str,
+            description_url: str,
+            device: OhmDevice | None = None,
     ) -> None:
         """Initialize the Player."""
-        super().__init__(provider, player_id)
-        self.logger = self.provider.logger.getChild(self.player_id)
+        super().__init__(provider, protocol_id)
+        self.logger = self.provider.logger.getChild(protocol_id)
         self.profile: OhmDevice | None = device
         self.upnp_device: UpnpDevice | None = None
         self.description_url: str = description_url
         self.last_seen: float = time.time()
         self.lock = asyncio.Lock()  # Held when connecting or disconnecting the device
         self.force_poll = False
-        self.state_update_pending: bool = False
-        self.state_update_period_ms: int = 1000
         self.product_source_xml: Element | None = (
             None  # state var converted from string
         )
         self._observed_playback_state: PlaybackState | None = None
         self._playing_since: float | None = None
         self._attr_name: str = "Linn/OpenHome Media Player"
-        self.player: Player | None = None
         self.playlist_id = None
         self._attr_active_source: str | None = None
         self._device_has_next_media: bool = False
         self.controlled_by_mass: bool = (
             False  # must opt in when mass issues a control command
         )
-        self.trailing_id: int = -1  # negative is sentinel for not assigned
-        self.selected_play_source: str = RADIO
+        self.selected_playback_mode: str = RADIO
         self.active_source_type = RADIO
         self.playlist_ids = []
-        # self._attr_source_list = []
 
     def set_available(self, available: bool) -> None:
         """Set the availability of the player."""
         self._attr_available = available
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return False
 
     @property
     def has_play_media(self) -> bool:
@@ -184,30 +177,33 @@ class OpenHomePlayer(Player):
 
         :return: True if setup was successful, False if device should be ignored.
         """
-        self.logger.debug("SETUP: %s", self.player_id)
+        self.logger.debug("SETUP: %s", self.protocol_id)
 
         await self._device_connect()
 
         if self.profile and not self.has_play_media:
             self.logger.debug("Ignoring %s - no play capability", self.profile.name)
+            await self._device_disconnect()
             return False
 
-        self._attr_name = self.profile.name
+        self._attr_name = self.profile.name if self.profile else ""
         self.set_static_attributes()
-        await self.mass.players.register_or_update(self)
+        await self.mass.players.register(self)
 
         assert self.mass.players is not None
-        self._attr_active_source = self.mass.players.get_player(
-            self.player_id
-        ).protocol_parent_id
+        player = self.mass.players.get_player_by_protocol(self.protocol_id)
+        active_queue = self.mass.players.get_active_queue(player) if player else None
+        self.logger.debug("SETUP ACTIVE QUEUE ID %s", active_queue.queue_id)
 
-        self.selected_play_source = str(
-            await self.mass.config.get_player_config_value(
-                player_id=self.player_id, key=CONF_SELECT_DEVICE_SOURCE_KEY
-            )
-        )
+        self.selected_playback_mode = self.get_config_value(CONF_SELECT_DEVICE_SOURCE_KEY, default=RADIO)
 
-        await self.profile.async_update_state_variables()
+        try:
+            await self.profile.async_update_state_variables()
+        except UpnpConnectionTimeoutError as error:
+            self.logger.debug("SETUP: UpnpConnectionTimeoutError %s", error)
+        except UpnpConnectionError as error:
+            self.logger.debug("SETUP: UpnpConnectionError %s", error)
+
         await self.set_dynamic_attributes()
         return True
 
@@ -216,6 +212,8 @@ class OpenHomePlayer(Player):
         self._attr_poll_interval = self.poll_interval
         self._set_player_features()
 
+    # FIXME if source is something else (digital, analogue etc.) then object is not AudioItem
+    #[AudioItem(id='', parent_id='-1', restricted='1', title='Transporter Digital', creator=None, res=[], write_status=None, ref_id=None, bookmark_id=None, genre=None, description=None, long_description=None, publisher=None, language=None, relation=None, rights=None, descriptors=[])]
     async def set_dynamic_attributes(self) -> None:
         """
         Update/set MA attributes from state variables.
@@ -223,19 +221,6 @@ class OpenHomePlayer(Player):
         Use after poll all variables has occurred
         When subscribed each update should be handled by service event handler
         """
-        self.logger.warning("SET_DYNAMIC_ATTRIBUTES STARTED")
-        # updates all of the following
-        # _attr_available
-        # _attr_name
-        # _attr_volume_level
-        # _attr_volume_muted
-        # _attr_playback_state
-        # _attr_current_media
-        # _attr_source_list
-        # _attr_active_source
-        # _attr_elapsed_time
-        # _attr_elapsed_time_last_updated
-
         available = self.profile is not None and self.profile.device.available
         self._attr_available = available
         if not available:
@@ -256,16 +241,14 @@ class OpenHomePlayer(Player):
         self._attr_volume_level = (
             int(volume_level) if volume_level is not None else None
         )
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 1a")
-
         # determine playback state
         _playback_state = self._transport_state_to_playback_state(
             self.profile.transport_state
         )
 
         if _playback_state is not None:
-            prev_playback_state = self._observed_playback_state
             self._observed_playback_state = _playback_state
+            prev_playback_state = self._observed_playback_state
 
             if _playback_state != PlaybackState.PLAYING:
                 self._playing_since = None
@@ -277,17 +260,15 @@ class OpenHomePlayer(Player):
         media_title = media_artist = media_album = media_image_url = media_duration = (
             None
         )
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 2a %s", self.profile.info_metadata)
 
         if (
-            self.profile.info_metadata is not None
-            and len(self.profile.info_metadata) > 0
+                self.profile.info_metadata is not None
+                and len(self.profile.info_metadata) > 0
         ):
             try:
                 metadata = didl_lite.from_xml_string(
                     self.profile.info_metadata, strict=False
                 )  # Linn metadata
-                # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 2b")
             except ParseError as err:
                 # log the error, player will be updated with media_* values equal to None
                 self.logger.debug(
@@ -297,27 +278,21 @@ class OpenHomePlayer(Player):
                     self.profile.info_metadata,
                 )
             else:
-                # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 2c")
+                self.logger.debug("SET_DYNAMIC_ATTRIBUTES METADATA %s", metadata)
                 if metadata is not None and len(metadata) > 0:
-                    media_title = metadata[0].title  # type: ignore[possibly-undefined]
-                    media_artist = metadata[0].artist  # type: ignore[possibly-undefined]
+                    media_title = metadata[0].title
+                    media_artist = metadata[0].artist
                     media_album = metadata[0].album
                     media_image_url = metadata[0].albumArtURI
                     res = metadata[0].res[0]
                     media_duration = res.duration
-                    # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 2d %s", media_title)
 
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 2e info_uri: %s", self.profile.info_uri)
         _track_uri: str = (
             str(self.profile.info_uri) if self.profile.info_uri is not None else ""
         )
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 3b media_duration %s", media_duration)
-
         duration = (
             time_hms_to_sec(media_duration) if media_duration is not None else None
         )
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 3b duration_s %s", duration_s)
-
         self.set_current_media(
             clear_all=True,
             uri=_track_uri,
@@ -327,7 +302,6 @@ class OpenHomePlayer(Player):
             image_url=media_image_url,
             duration=duration,
         )
-        # self.logger.warning("SET_DYNAMIC_ATTRIBUTES 4 %s", self._attr_current_media)
 
         if self.product_source_xml:
             self._attr_source_list = self._source_list_from_source_xml(
@@ -335,19 +309,17 @@ class OpenHomePlayer(Player):
             )
         else:
             self._attr_source_list = []
-        self.logger.warning("SOURCES %s", self._attr_source_list[0].name)
-        self.logger.warning("SET_DYNAMIC_ATTRIBUTES OK")
+        self.logger.debug("SET_DYNAMIC_ATTRIBUTES sources %s", self._attr_source_list[0].name)
 
     async def run_setup_flow(self, session: SetupSession) -> None:
-        self.logger.debug("RUN_SETUP_FLOW STARTED")
+        self.logger.debug("RUN_SETUP_FLOW started")
         # values = await session.form([...])
         # or see sendspin for example
 
-        # TODO: figure what would be useful to put here
+        # TODO: figure what would be most useful to put here
         await self.reset_playlist()
-        await self.setup()
-
-        self.logger.debug("IS_SUBSCRIBED: %s", self.profile.is_subscribed)
+        await self._resubscribe_all()
+        self.logger.debug("run_setup_flow IS_SUBSCRIBED: %s", len(self.profile._subscriptions))
 
         await session.finish({})
 
@@ -355,6 +327,28 @@ class OpenHomePlayer(Player):
     def poll_interval(self) -> int:
         """Return the interval in seconds to poll the player for state updates."""
         return 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods the player can play a queue with."""
+        # Every player is offered track by track, player queue and continuous stream.
+        # Continuous (PlaybackMethod.CONTINUOUS)
+        #   the whole queue as one stream (flow mode)
+        # Player Queue (PlaybackMethod.PLAYER_QUEUE)
+        #   The next track is handed over ahead of time with enqueue_next_media with PlayerFeature.ENQUEUE.
+        # Track by track (PlaybackMethod.TRACK_BY_TRACK)
+        #   The queue starts each next track once the player went idle at the end of the one before,
+        #   so the player must report the item it plays, its state and its position while it plays.
+        #   A player that asks for each next track itself also overrides requests_next_item.
+        #   Override this to leave a method out, such as track by track on a player that gets a
+        #   queue as one stream pushed to it or that cannot report the end of a track.
+        # The user picks one of these in the playback method setting
+        #   Track by Track, started by Music Assistant (TRACK_BY_TRACK)
+        #   Track by Track, queued on the player (PLAYER_QUEUE)
+        #   Continuous stream (CONTINUOUS)
+        # Without a choice the player queue plays when offered, else the continuous stream
+        # Override default_playback_method for another default.
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
@@ -368,7 +362,7 @@ class OpenHomePlayer(Player):
 
         if has_radio:
             CONF_SELECT_DEVICE_SOURCE.default_value = RADIO
-        else:  # expected that most devices do have radio so opt out rather than opt in
+        else:
             CONF_SELECT_DEVICE_SOURCE.default_value = PLAYLIST
             radio_option.disabled = True
             radio_option.disabled_reason = "Player does not support Radio"
@@ -404,8 +398,8 @@ class OpenHomePlayer(Player):
         )
 
         await self.profile.async_volume_set_mute(muted)
-        # self.update_state()
-        await self._update_player()
+        self.update_state()
+        # await self._update_player()
 
     @catch_request_errors
     async def play(self) -> None:
@@ -419,76 +413,51 @@ class OpenHomePlayer(Player):
             )
 
     async def reset_radio(self) -> None:
-        self.logger.debug("RESET %s for player %s", RADIO, self.display_name)
-        if self.active_source_type == RADIO:
-            self.cancel_next_media_timer()
+        self.logger.debug("RESET_RADIO for player %s", self.display_name)
+        self.cancel_next_media_timer()
 
     async def reset_playlist(self) -> None:
-        self.logger.debug("RESET %s for player %s", PLAYLIST, self.display_name)
-        if self.active_source_type == PLAYLIST:
-            for playlist_id in self.playlist_ids:
-                self.mass.call_later(
-                    delay=3,
-                    target=self._delete_track,
-                    playlist_id=playlist_id,
-                    task_id=f"ohm_delete_tracks_on_reset_{playlist_id}",
-                )
+        self.logger.debug("RESET_PLAYLIST for player %s, deleting %s", self.display_name, self.playlist_ids)
+        self.mass.create_task(
+            self._delete_tracks(self.playlist_ids),
+            task_id=f"ohm_delete_tracks_on_reset_{self.protocol_id}",
+            eager_start=True,
+        )
 
     @catch_request_errors
     async def stop(self) -> None:
         """Stop command."""
         self.logger.debug("Command STOP for player %s", self.display_name)
-        await self.reset_radio()
-        await self.reset_playlist()
         try:
             await self.profile.async_stop()
         except UpnpError:
             self.logger.debug(
                 "Could not execute STOP command on player %s", self.display_name
             )
-
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_current_media = None
+        self.update_state()
 
     @catch_request_errors
     async def pause(self) -> None:
         """Pause command."""
         self.logger.debug("Command PAUSE for player %s", self.display_name)
-        # TODO Pause/Play doesn't work
-        #  Play adds new tracks
-        #  old tracks not removed
-        # Service has Pause is different from CanPause
+        # TODO Fix Pause then Play
 
-        # Get CAN_PAUSE capability, polling if necessary
-        can_pause = self.profile.get_state_variable_value(
-            Service.TRANSPORT, TransportState.CAN_PAUSE
-        )
-        if can_pause is None:
-            await self.profile._async_poll_state_variables(
-                Service.TRANSPORT, Transport.STREAM_INFO
+        try:
+            await self.profile.async_pause()
+        except UpnpError:
+            self.logger.warning(
+                "Could not execute PAUSE command on player %s", self.display_name
             )
-            can_pause = self.profile.get_state_variable_value(
-                Service.TRANSPORT, TransportState.CAN_PAUSE
-            )
-        # If device supports pause, use pause; otherwise fall back to stop
-        if can_pause:
-            try:
-                await self.profile.async_pause()
-            except UpnpError:
-                self.logger.warning(
-                    "Could not execute PAUSE command on player %s", self.display_name
-                )
-        else:
-            try:
-                await self.stop()
-            except UpnpError:
-                self.logger.warning(
-                    "Could not execute STOP command on player %s", self.display_name
-                )
-
+        # self._attr_playback_state should be set by Event
         if self.active_source_type == RADIO:
             self.cancel_next_media_timer()
         if self.active_source_type == PLAYLIST:
             # TODO Handle timers etc. for Playlist
             pass
+        self._attr_playback_state = PlaybackState.PAUSED  # or it might be stopped
+        self.update_state()
 
     @catch_request_errors
     async def next_track(self) -> None:
@@ -522,77 +491,95 @@ class OpenHomePlayer(Player):
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media command."""
+        assert self.profile is not None  # type checking
         self.logger.debug("Command PLAY_MEDIA for player %s", self.display_name)
+        self.logger.debug("Playback method %s", self.playback_method)
         self.controlled_by_mass = True
 
-        url = await self.provider.mass.streams.resolve_stream_url(self.player_id, media)
-        didl_metadata = create_didl_metadata(media, url)
-        # self.logger.warning("didl_metadata: %s", didl_metadata)
+        # always clear queue (by sending stop) first
+        # await self.stop()
+        # await self.reset_radio()
+        # await self.reset_playlist()
+
+        url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        didl_metadata = create_didl_metadata(media=media, url=url,
+                                             served_as_file=self.mass.streams.stream_url_serves_as_file(url))
+
+        # self.logger.debug("didl_metadata: %s", didl_metadata)
         # title = media.title or media.uri
+
         # optimistically set the state here to help in case of a player
         # that is slow or failing to report state changes.
-        prev_state = self._attr_playback_state
+        # prev_state = self._attr_playback_state
+        # self._attr_playback_state = PlaybackState.PLAYING
+        # self._attr_elapsed_time = 0
+        # self._attr_elapsed_time_last_updated = time.time()
 
-        # playback source is controlled by selection in protocol settings
-        self.selected_play_source = str(
-            await self.mass.config.get_player_config_value(
-                player_id=self.player_id, key=CONF_SELECT_DEVICE_SOURCE_KEY
-            )
-        )
+        # playback mode is controlled by selection in Settings - Players - Output Protocols - Select playback mode
+        self.selected_playback_mode = self.get_config_value(CONF_SELECT_DEVICE_SOURCE_KEY, default=RADIO)
+        if self.selected_playback_mode == RADIO:
+            self.logger.debug("Command PLAY_MEDIA selected %s", RADIO)
 
-        try:
-            if self.selected_play_source == RADIO:
-                self.logger.debug("Command PLAY_MEDIA selected %s", RADIO)
-                await self.reset_radio()
-                # workaround to avoid hung buffering problem with Linn DSM - flip source away from Radio
-                if self.profile.product_source_xml is not None:
-                    radio_index = get_source_index_of_type(
-                        self.profile.product_source_xml, RADIO
-                    )
-                    if radio_index and radio_index != 0:
-                        new_index = 0  # expect this to be Playlist and always available
-                await self.profile.async_product_set_source_index(new_index)  # type: ignore[possibly-undefined]
+            # workaround to avoid hung buffering problem with Linn DSM
+            if self.profile.product_source_xml is not None:
+                radio_index = get_source_index_of_type(
+                    self.profile.product_source_xml, RADIO
+                )
+                if radio_index is not None and radio_index != 0:
+                    new_index = 0  # assume this to be available
+                try:
+                    # flip source away from Radio
+                    await self.profile.async_product_set_source_index(new_index)  # type: ignore[possibly-undefined]
+                except Exception as err:
+                    self.logger.debug("PLAY_MEDIA async_product_set_source_index Exception %s", err)
+                    # self._attr_playback_state = prev_state  # rollback optimistic state
+                    raise
+
+            try:
                 await self.profile.async_radio_set_channel(url, didl_metadata)
+                # allow reaction time for device to flip back to Radio before playing
                 await asyncio.sleep(
                     0.5
-                )  # allow reaction time for device to flip back to Radio
+                )
                 await self.profile.async_radio_play()
-            elif self.selected_play_source == PLAYLIST:  # use Playlist
-                self.logger.debug("Command PLAY_MEDIA selected %s", PLAYLIST)
+            except Exception as err:
+                self.logger.debug("PLAY_MEDIA async_radio_set_channel Exception %s", err)
+                # self._attr_playback_state = prev_state  # rollback optimistic state
+                raise
+        elif self.selected_playback_mode == PLAYLIST:  # use Playlist
+            # TODO check it handles Continuous as well as Track by Track
+            self.logger.debug("Command PLAY_MEDIA selected %s", PLAYLIST)
+            try:
                 last_id = await self.profile.async_playlist_last_id()
-                # if stopped, remove any orphaned ids
-                if self._attr_playback_state == PlaybackState.IDLE:
-                    await self.reset_playlist()
                 new_id = (
                     await self.profile.async_playlist_insert(
                         last_id, url, didl_metadata
                     )
                 ).get("NewId")
                 if new_id is not None:
+                    # play track at new_id
                     await self.profile.async_playlist_seek_id(
                         new_id
-                    )  # play track at new_id
-                    # add new_id to array
+                    )
                     self.playlist_ids.append(new_id)
-                    self.logger.debug("PLAY_MEDIA new_id %s PLAYLIST_IDS %s", new_id, self.playlist_ids)
-        except Exception:
-            self._attr_playback_state = prev_state  # rollback optimistic state
-            raise
-        else:
-            self.logger.debug("PLAY_MEDIA set_current_media %s", url)
-            self.set_current_media(
-                uri=url,
-                title=media.title,
-                artist=media.artist,
-                album=media.album,
-                image_url=media.image_url,
-                duration=media.duration,
-                source_id=media.source_id,
-                clear_all=True,
-            )
-            self._attr_playback_state = PlaybackState.PLAYING
-            self._attr_elapsed_time = 0
-            self._attr_elapsed_time_last_updated = time.time()
+                    self.logger.debug("PLAY_MEDIA NEW_ID: %s PLAYLIST_IDS: %s", new_id, self.playlist_ids)
+            except Exception as err:
+                self.logger.debug("PLAY_MEDIA async_playlist_seek_id Exception %s", err)
+                # self._attr_playback_state = prev_state  # rollback optimistic state
+                raise
+
+        self.logger.debug("PLAY_MEDIA set_current_media %s", url)
+        self.set_current_media(
+            uri=url,
+            title=media.title,
+            artist=media.artist,
+            album=media.album,
+            image_url=media.image_url,
+            duration=media.duration,
+            source_id=media.source_id,
+            clear_all=True,
+        )
+
         self.update_state(force_update=True)
 
     @catch_request_errors
@@ -600,11 +587,14 @@ class OpenHomePlayer(Player):
         """Handle enqueuing of the next queue item on the player."""
         assert self.profile is not None  # for type checking
         next_track_url = await self.provider.mass.streams.resolve_stream_url(
-            self.player_id, media
+            self.protocol_id, media
         )
-        didl_metadata = create_didl_metadata(media, next_track_url)
+        didl_metadata = create_didl_metadata(media=media, url=next_track_url,
+                                             served_as_file=self.mass.streams.stream_url_serves_as_file(next_track_url))
 
-        active_queue = self.mass.player_queues.get_active_queue(self.player_id)
+        player = self.mass.players.get_player_by_protocol(self.protocol_id)
+        active_queue = self.mass.players.get_active_queue(player) if player else None
+
         if active_queue is None:
             self.logger.debug("No active queue")
             return
@@ -614,7 +604,7 @@ class OpenHomePlayer(Player):
         remaining_time: float = 0.0
         if queue.current_item.duration is not None:
             remaining_time = (
-                float(queue.current_item.duration) - queue.corrected_elapsed_time
+                    float(queue.current_item.duration) - queue.corrected_elapsed_time
             )
             remaining_time = max(0, remaining_time)
 
@@ -623,17 +613,15 @@ class OpenHomePlayer(Player):
             # schedule a play_media for when track has ended
             if active_queue.state == PlaybackState.PLAYING:
                 self.mass.call_later(
-                    remaining_time,
-                    self.play_media,
-                    media,
+                    target=self.play_media(media),
                     task_id=f"ohm_enqueue_{active_queue_id}",
+                    delay=remaining_time,
                 )
         elif self.active_source_type == PLAYLIST:
             # append track to Playlist
             self.logger.debug("ENM: append track to Playlist %s", self.active_source_type)
 
             current_id = (await self.profile.async_playlist_id())["Value"]
-            self.trailing_id = current_id
             current_uri = (await self.profile.async_playlist_read(current_id)).get(
                 "Uri"
             )
@@ -643,23 +631,23 @@ class OpenHomePlayer(Player):
             #     # and if next track is not a repeat of current track
             self.logger.debug("ENM: %s %s %s %s", next_track_url, current_uri, self.profile.transport_state, current_id)
             if (
-                next_track_url is not None
-                # and self.profile.transport_state == TransportStateAllowedValues.PLAYING
-                and current_id == last_id
-                and current_uri != next_track_url
+                    next_track_url is not None
+                    # and self.profile.transport_state == TransportStateAllowedValues.PLAYING
+                    and current_id == last_id
+                    and current_uri != next_track_url
             ):  # at end of track playlist
                 self.logger.debug("ENM: async_playlist_insert")
                 new_id = (await self.profile.async_playlist_insert(
                     last_id, next_track_url, didl_metadata)
-                ).get("NewId")
+                          ).get("NewId")
                 if new_id is not None:
                     self.playlist_ids.append(new_id)
                 self._device_has_next_media = True
-                self.logger.warning(
-                    "ENQUEUE NEXT MEDIA: %s - %s", media.artist, media.title
+                self.logger.debug(
+                    "ENM: %s - %s", media.artist, media.title
                 )
-                self.logger.warning(
-                    "ENM PLAYLIST_IDS: %s", self.playlist_ids
+                self.logger.debug(
+                    "ENM: playlist_ids: %s", self.playlist_ids
                 )
 
         self.update_state()
@@ -667,11 +655,11 @@ class OpenHomePlayer(Player):
     def cancel_next_media_timer(self) -> None:
         """Cancel the next media scheduled task on the player."""
         assert self.profile is not None
-        # active_queue = self.mass.player_queues.get_active_queue(self.player_id)
-        active_queue = self.mass.player_queues.get_active_queue(self.player_id)
+        player = self.mass.players.get_player_by_protocol(self.protocol_id)
+        active_queue = self.mass.players.get_active_queue(player) if player else None
+
         if active_queue is not None:
             self.mass.cancel_timer(task_id=f"ohm_enqueue_{active_queue.queue_id}")
-            # self.mass.cancel_task(task_id=f"ohm_next_track_{active_queue.queue_id}")
 
     @catch_request_errors
     async def select_source(self, source_name: str) -> None:
@@ -710,14 +698,13 @@ class OpenHomePlayer(Player):
         try:
             now = time.time()
             do_ping = (
-                self.force_poll or (now - self.last_seen) > 60
+                    self.force_poll or (now - self.last_seen) > 60
             )  # TODO determine best value for this
 
             with suppress(ValueError, ParseError):
                 self.logger.debug("Poll ALL state variables: %s", self._attr_name)
                 await self.profile.async_update_state_variables(do_ping=do_ping)
         except UpnpError as err:
-            # self.logger.debug("Device unavailable: %r", err)
             await self._device_disconnect()
             raise PlayerUnavailableError from err
         else:
@@ -738,10 +725,10 @@ class OpenHomePlayer(Player):
     def get_mac_from_udn(udn: str) -> str | None:
         """Return a mac-address-like string from the UDN of the device."""
         udn = udn.removeprefix("uuid:")
-        mac_like = udn[udn.find("-") + 1 : udn.rfind("-")]
+        mac_like = udn[udn.find("-") + 1: udn.rfind("-")]
         mac_like = mac_like.replace("-", "")
         # Format string like a MAC address i.e. XX:XX:XX:XX:XX:XX
-        mac_like = ":".join(mac_like[i : i + 2].upper() for i in range(0, 12, 2))
+        mac_like = ":".join(mac_like[i: i + 2].upper() for i in range(0, 12, 2))
         if len(mac_like) == 17:
             return mac_like
         return None
@@ -790,7 +777,7 @@ class OpenHomePlayer(Player):
 
     @staticmethod
     def _transport_state_to_playback_state(
-        transport_state: str | None,
+            transport_state: str | None,
     ) -> PlaybackState | None:
         """
         Return MA playback state from Linn/OpenHome Media device transport state.
@@ -809,14 +796,14 @@ class OpenHomePlayer(Player):
             case TransportStateAllowedValues.WAITING:
                 return None
             case _:
-                # not given an allowed value
+                # not an allowed value
                 return PlaybackState.UNKNOWN
 
     # endregion
 
     async def _device_connect(self) -> None:
         """Connect Linn/OpenHome Media Device."""
-        self.logger.warning("_device_connect: %s", self.description_url)
+        self.logger.debug("_DEVICE_CONNECT: %s", self.description_url)
 
         async with self.lock:
             if self.profile is not None:
@@ -827,24 +814,35 @@ class OpenHomePlayer(Player):
             if TYPE_CHECKING:
                 assert isinstance(self.provider, OpenHomePlayerProvider)
             # if self.upnp_device is None:
-            self.upnp_device = await self.provider.upnp_factory.async_create_device(
-                self.description_url
-            )
-            self.logger.warning("_device_connect: upnp_device %s", self.upnp_device)
-            self.logger.warning("_device_connect: %s %s", self.upnp_device.model_name, self.upnp_device.manufacturer)
+            try:
+                self.upnp_device = await self.provider.upnp_factory.async_create_device(
+                    self.description_url
+                )
+            except UpnpConnectionTimeoutError as err:
+                self.logger.debug("_DEVICE_CONNECT: UpnpConnectionTimeoutError")
+                # TODO maybe retry in case it was a temporary glitch
+
+            if self.upnp_device is None:
+                self.logger.debug("_DEVICE_CONNECT: upnp_device is None")
+                return
+
+            # self.logger.debug("_DEVICE_CONNECT: upnp_device %s", self.upnp_device)
+            self.logger.debug("_DEVICE_CONNECT: %s %s", self.upnp_device.model_name, self.upnp_device.manufacturer)
 
             self._attr_device_info = DeviceInfo(
                 model=self.upnp_device.model_name,
                 manufacturer=self.upnp_device.manufacturer,
             )
-            self.logger.warning("_device_connect: Model Manufacturer %s", self._attr_device_info)
-
             # Create profile wrapper
             if OhmDevice.is_profile_device(self.upnp_device):
                 self.profile = OhmDevice(
                     self.upnp_device, self.provider.notify_server.event_handler
                 )
             else:
+                return
+
+            if self.profile is None:
+                self.logger.error("_DEVICE_CONNECT: profile is None")
                 return
 
             # replace default services with just those of interest
@@ -871,15 +869,18 @@ class OpenHomePlayer(Player):
                 },
             }
 
+            # override default subscribe timeout
+            self.profile.SUBSCRIBE_TIMEOUT = timedelta(minutes=7)  # default currently is 9 but Linn caps at 30
             # Subscribe to event notifications
             try:
                 self.profile.on_event = self._handle_event
                 # doesn't seem to be possible to alter auto_resubscribe timeout elegantly
-                # should be set to 30 at declaration and use device value if provided
+                # should be set to 30mins at declaration and use device value if provided
                 # hoping that at least one of these assignments work
                 # async_upnp_client.profiles.profile.SUBSCRIBE_TIMEOUT = timedelta(minutes=30)
-                # self.profile.SUBSCRIBE_TIMEOUT = timedelta(minutes=30)  # default currently is 9 but Linn caps at 30
                 await self.profile.async_subscribe_services(auto_resubscribe=True)
+            except UpnpConnectionTimeoutError as err:
+                self.logger.debug("async_subscribe_services timeout: %s", err)
             except UpnpResponseError as err:
                 # Device rejected subscription request.
                 # This is OK, variables will be polled instead.
@@ -895,6 +896,9 @@ class OpenHomePlayer(Player):
                 self.logger.debug(
                     "async_subscribe_services was successful %s", self._attr_device_info
                 )
+                # profile can now be regarded as available
+                self.set_available(True)
+
                 # Identifiers in descending priority MAC_ADDRESS, UUID, IP_ADDRESS
                 # MAC_ADDRESS is extracted from UUID if format of UDN is UUID-like
                 # MAC_ADDRESS will be validated by player controller enrich_device_mac_address
@@ -919,7 +923,7 @@ class OpenHomePlayer(Player):
                 # Try to extract just the IP from the URL for device matching
                 # All currently known examples have a higher priority identifier available
                 ip_address = (
-                    self.profile.device.presentation_url or self.description_url
+                        self.profile.device.presentation_url or self.description_url
                 )
                 with suppress(ValueError):
                     parsed = urlparse(ip_address)
@@ -932,44 +936,41 @@ class OpenHomePlayer(Player):
         """Destroy connections to the device."""
         async with self.lock:
             if not self.profile:
-                self.logger.debug(
-                    "Cannot disconnect from a device that's not connected"
-                )
+                self.logger.debug("Disconnecting from device that's not connected")
                 return
 
             self.logger.debug("Disconnecting from %s", self.profile.name)
 
             self.profile.on_event = None
-            old_device = self.profile
-            self.profile = None
+            old_profile = self.profile
+            self.device = None
             self.set_available(False)
-            await old_device.async_unsubscribe_services()
+            await old_profile.async_unsubscribe_services()
         self.update_state()
 
-    async def _deferred_update(self) -> None:
-        """Defer update for a period."""
-        await asyncio.sleep(self.state_update_period_ms / 1000.0)
-        self.update_state()
+    # async def _deferred_update(self) -> None:
+    #     """Defer update for a period."""
+    #     await asyncio.sleep(self.state_update_period_ms / 1000.0)
+    #     self.update_state()
 
-    async def _delete_track(self, playlist_id: int):
-        # id_array_b64 = (await self.profile.async_playlist_id_array())["Array"]
-        # id_array = self.profile._decode_id_array(id_array_b64)
-        # if playlist_id in id_array and playlist_id in self.playlist_ids:
-        try:
-            await self.profile.async_playlist_delete_id(playlist_id)
-            if playlist_id in self.playlist_ids:
-                self.playlist_ids.remove(playlist_id)
-            self.logger.debug("_DELETE_TRACK deleted %s", playlist_id)
-        except UpnpActionError as error:
-            self.logger.debug("_DELETE_TRACK %s %s %s", error.error_code, error.error_desc, playlist_id)
-            if playlist_id in self.playlist_ids:
-                self.playlist_ids.remove(playlist_id)
-        except UpnpResponseError as error:
-            self.logger.debug("_DELETE_TRACK %s: %s", error.status, playlist_id)
-        # except ValueError as error:
-        #     self.logger.debug("_DELETE_TRACK id %s not in playlist_id", error, playlist_id)
-            await self.profile.async_playlist_delete_id(playlist_id)
-        self.logger.debug("_DELETE_TRACK now playlist_ids %s", self.playlist_ids)
+    async def _delete_tracks(self, playlist_ids: list[int]):
+        self.logger.debug("_DELETE_TRACKS: deleting %s track(s)", len(playlist_ids))
+        for playlist_id in playlist_ids:
+            try:
+                await self.profile.async_playlist_delete_id(playlist_id)
+                if playlist_id in self.playlist_ids:
+                    self.playlist_ids.remove(playlist_id)
+                self.logger.debug("_DELETE_TRACKS: deleted id-%s", playlist_id)
+            except UpnpActionError as error:
+                self.logger.debug("_DELETE_TRACKS: code-%s desc-%s id-%s", error.error_code, error.error_desc, playlist_id)
+                if playlist_id in self.playlist_ids:
+                    self.playlist_ids.remove(playlist_id)
+            except UpnpResponseError as error:
+                self.logger.debug("_DELETE_TRACKS: status-%s id-%s", error.status, playlist_id)
+                # except ValueError as error:
+                #     self.logger.debug("_DELETE_TRACKS: id %s not in playlist_id %s", error, playlist_id)
+                await self.profile.async_playlist_delete_id(playlist_id)
+        self.logger.debug("_DELETE_TRACKS: playlist_ids remaining-%s", self.playlist_ids)
 
     async def _advance_queue(self, queue_id: str) -> None:
         """
@@ -977,7 +978,7 @@ class OpenHomePlayer(Player):
 
         :param queue_id: the id of the queue to advance
         """
-        self.logger.warning("ADVANCE: CALLED %s", queue_id)
+        self.logger.debug("ADVANCE: queue %s", queue_id)
 
         # extracted from state management part of player queues controller next()
         self.mass.player_queues._check_player_permission(queue_id)
@@ -985,34 +986,29 @@ class OpenHomePlayer(Player):
             raise InvalidCommand(f"Queue {queue_id} is not active")
         self.mass.player_queues._set_transitioning(queue_id, True)
         idx = self.mass.player_queues._queue_data[queue_id].queue.current_index
-        self.logger.warning("ADVANCE IDX: %s", idx)
+        self.logger.debug("ADVANCE: idx %s", idx)
         if idx is None:
-            self.logger.warning("Queue %s has no current index", queue.display_name)
+            self.logger.warning("ADVANCE: queue %s has no current index", queue.display_name)
             self.mass.player_queues._set_transitioning(queue_id, False)
             return
 
         # region REPORT
-        # self.logger.warning("ADVANCE: queue: %s %s %s %s", _queue.items, _queue.state, _queue.current_index, _queue.current_item.queue_item_id)
-        self.logger.warning("ADVANCE: _DEVICE_HAS_NEXT_MEDIA %s", self._device_has_next_media)
-        self.logger.warning("ADVANCE: ATTR PLAYBACK STATE: %s", self._attr_playback_state)
-        # self.logger.warning("ADVANCE: QUEUE PLAYBACK STATE: %s", _queue.state)
-        # self.logger.warning("ADVANCE: BASE URL: %s", self.mass.streams.base_url)
-        # self.logger.warning("ADVANCE: DS URI: %s", uri)
-        self.logger.warning("ADVANCE: controlled_by_mass: %s", self.controlled_by_mass)
-
+        self.logger.debug("ADVANCE: _device_has_next_media %s", self._device_has_next_media)
+        self.logger.debug("ADVANCE: _attr_playback_state: %s", self._attr_playback_state)
+        self.logger.debug("ADVANCE: controlled_by_mass: %s", self.controlled_by_mass)
 
         # endregion
 
         base_url = self.mass.streams.base_url
         uri = self.profile.get_state_variable_value(Service.INFO, InfoState.URI)
-        self.logger.warning("ADVANCE: uri: %s", uri)
+        self.logger.debug("ADVANCE: uri %s", uri)
 
         if uri is not None:
             self.controlled_by_mass = uri.startswith(base_url)
-            self.logger.warning("ADVANCE: MASS CONTROL IS: %s", self.controlled_by_mass)
+            self.logger.debug("ADVANCE: controlled_by_mass %s", self.controlled_by_mass)
 
         if not self.controlled_by_mass:
-            self.logger.warning("ADVANCE: NOT MASS CONTROL, RETURNING")
+            self.logger.debug("ADVANCE: not mass control, returning")
             return
 
         # ACTION
@@ -1022,12 +1018,12 @@ class OpenHomePlayer(Player):
             else None
         )
         is_idle = self._attr_playback_state == PlaybackState.IDLE
-        self.logger.warning("ADVANCE: IS LAST TRACK %s %s %s", is_last_track, is_idle, self._attr_playback_state)
+        self.logger.debug("ADVANCE: is_last_track-%s is_idle-%s _attr_playback_state-%s", is_last_track, is_idle, self._attr_playback_state)
 
         if (
-            self._device_has_next_media and not is_idle and not is_last_track
+                self._device_has_next_media and not is_idle and not is_last_track
         ):  # order by most frequently False?
-            self.logger.warning("ADVANCE: ADVANCING")
+            self.logger.debug("ADVANCE: advancing")
             self._device_has_next_media = (
                 False  # reset flag, to be set by enqueue_next_media
             )
@@ -1040,40 +1036,43 @@ class OpenHomePlayer(Player):
             if queue_player := self.mass.players.get_player(queue_id, True):
                 queue_player.update_state()
             self.update_state()
-            # remove played mass track from Playlist
-            if len(self.playlist_ids) > 0:
-                played_id = self.playlist_ids[0]
-                self.logger.warning("ADVANCE: TRAILING_ID %s", played_id)
+            # remove played track from Playlist
+            if len(self.playlist_ids) > 1:
+                trailing_id = self.playlist_ids[0]
+                self.logger.debug("ADVANCE: delete trailing id %s", trailing_id)
                 self.mass.call_later(
-                    delay=3,
-                    target=self._delete_track,
-                    playlist_id=played_id,
-                    task_id=f"ohm_delete_trailing_{played_id}",
+                    target=self._delete_tracks(playlist_ids=[trailing_id]),
+                    task_id=f"ohm_delete_trailing_id_{trailing_id}",
+                    delay=1,
                 )
 
-        self.logger.warning("ADVANCE: PRE END OF QUEUE %s %s", is_last_track, self._device_has_next_media)
+        # self.logger.debug("ADVANCE: PRE END OF QUEUE %s %s", is_last_track, self._device_has_next_media)
         if is_last_track and not self._device_has_next_media:
-            self.logger.warning("ADVANCE: *END OF QUEUE* %s %s", self._attr_playback_state, self._attr_elapsed_time)
+            self.logger.debug("ADVANCE: *END OF QUEUE* %s %s", self._attr_playback_state, self._attr_elapsed_time)
             # Why does it sometimes wait for the 5 seconds before stopping
             # last_id = await self.profile.async_playlist_last_id()
             self._attr_current_media = None
             self._attr_elapsed_time = None
             self._attr_elapsed_time_last_updated = None
-
             self._attr_playback_state = PlaybackState.IDLE
-            await self.mass.player_queues.stop(queue_id)
+            try:
+                await self.mass.player_queues.stop(queue.queue_id)
+            except MusicAssistantError as err:
+                # an error escaping here would end the player's state update worker
+                self.logger.warning("ADVANCE: failed to stop the queue of %s error-%s", self.display_name, err)
+
             # await self.stop()
+            await self.reset_playlist()
+
+            # self.logger.debug("ADVANCE: signal_update %s", queue_id)
             self.mass.player_queues.signal_update(queue_id)
+            # self.logger.debug("ADVANCE: get_player protocol %s", self.player.active_output_protocol)
             if queue_player := self.mass.players.get_player(queue_id, True):
                 queue_player.update_state()
             self.update_state()
 
-            # remove final played mass track(s) from Playlist
-            # TODO is this redundant now that STOP has been called
-            await self.reset_playlist()
-
     async def _handle_info_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Info service
@@ -1141,7 +1140,7 @@ class OpenHomePlayer(Player):
                 )
 
     async def _handle_playlist_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Playlist service
@@ -1152,7 +1151,7 @@ class OpenHomePlayer(Player):
             for sv in state_variables:
                 match sv.name:
                     case PlaylistState.TRANSPORT_STATE:
-                        self.logger.warning(
+                        self.logger.debug(
                             "PlaylistState.TRANSPORT_STATE: %s %s",
                             sv.value,
                             self.controlled_by_mass,
@@ -1174,13 +1173,17 @@ class OpenHomePlayer(Player):
                         self.playlist_id = sv.value
                     case PlaylistState.ID_ARRAY:
                         pass
+                    case PlaylistState.TRACKS_MAX:
+                        pass
+                    case PlaylistState.PROTOCOL_INFO:
+                        pass
                     case _:
                         self.logger.debug(
                             "Unhandled Playlist State Variable %s", sv.name
                         )
 
     async def _handle_product_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Product service
@@ -1203,11 +1206,11 @@ class OpenHomePlayer(Player):
                                     str(sv.value)
                                 )
                         except (
-                            ParseError,
-                            AttributeError,
-                            IndexError,
-                            KeyError,
-                            TypeError,
+                                ParseError,
+                                AttributeError,
+                                IndexError,
+                                KeyError,
+                                TypeError,
                         ):
                             self.logger.debug("Unable to process Source XML %s", sv.value)
                         else:
@@ -1218,7 +1221,7 @@ class OpenHomePlayer(Player):
                         pass
 
     async def _handle_radio_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Radio service
@@ -1236,15 +1239,24 @@ class OpenHomePlayer(Player):
                         pass
 
     async def _handle_time_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Time service
 
         :param state_variables: the state variables whose values have changed
         """
-        active_queue = self.mass.player_queues.get_active_queue(self.player_id)
+        # for pq in self.mass.player_queues:
+        #     self.logger.debug("PQ %s %s %s %s", pq.queue_id, pq.active, pq.display_name, pq.current_item)
+
         if self.controlled_by_mass:
+            player = self.mass.players.get_player_by_protocol(self.protocol_id)
+            active_queue = self.mass.players.get_active_queue(player) if player else None
+
+            if active_queue is None:
+                self.logger.debug("No active playback queue for %s", self.protocol_id)
+                return
+
             sv_dict = {}
             for sv in state_variables:
                 match sv.name:
@@ -1261,13 +1273,13 @@ class OpenHomePlayer(Player):
                         # only log significant differences in times - remove before release
                         # TODO reconcile time differences
                         if (
-                            self._attr_elapsed_time is not None
-                            and active_queue
-                            and abs(
-                                self._attr_elapsed_time
-                                - active_queue.corrected_elapsed_time
-                            )
-                            > 1.0
+                                self._attr_elapsed_time is not None
+                                and active_queue
+                                and abs(
+                            self._attr_elapsed_time
+                            - active_queue.corrected_elapsed_time
+                        )
+                                > 1.0
                         ):
                             self.logger.debug(
                                 "TIME: %s %s",
@@ -1278,17 +1290,17 @@ class OpenHomePlayer(Player):
                         pass
             # use the following condition as a gate for end of track
             if TimeState.TRACK_COUNT in sv_dict and sv_dict.get(TimeState.SECONDS) == 0:
-                self.logger.warning("ADVANCE QUEUE: track count %s", sv_dict.get(TimeState.TRACK_COUNT))
                 # Track has changed and is at start of new track
+                self.logger.debug("ADVANCE QUEUE: track count %s queue_id %s", sv_dict.get(TimeState.TRACK_COUNT),
+                                    active_queue.queue_id)
                 self.mass.create_task(
-                    target=self._advance_queue,
+                    self._advance_queue(queue_id=active_queue.queue_id),
+                    task_id=f"ohm_advance_queue_{active_queue.queue_id}",
                     eager_start=True,
-                    queue_id=self._attr_active_source,
-                    task_id=f"ohm_advance_queue_{self.player_id}",
                 )
 
     async def _handle_transport_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Transport service
@@ -1311,7 +1323,7 @@ class OpenHomePlayer(Player):
                     pass
 
     async def _handle_volume_event(
-        self, state_variables: Sequence[UpnpStateVariable[Any]]
+            self, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
         """
         Handle state variable changes from Volume service
@@ -1329,11 +1341,73 @@ class OpenHomePlayer(Player):
                     )
                 case _:
                     pass
+    ###################################################################################
+    ### patched from library  ###
+    async def _update_resubscriber_task(self) -> None:
+        """Start or stop the resubscriber task, depending on having subscriptions."""
+        # Clear out done task to make later logic easier
+        self.logger.debug("_update_resubscriber_task 1")
+        if self.profile._resubscriber_task and self.profile._resubscriber_task.cancelled():
+            self.profile._resubscriber_task = None
+
+        if self.profile._subscriptions and not self.profile._resubscriber_task:
+            self.logger.debug("Creating resubscribe_task 2")
+            # pylint: disable=fixme
+            self.profile._resubscriber_task = asyncio.create_task(
+                self.profile._resubscribe_loop(),
+                name=f"UpnpProfileDevice({self.name})._resubscriber_task",
+            )
+        self.logger.debug("_update_resubscriber_task 3")
+        if not self.profile._subscriptions and self.profile._resubscriber_task:
+            self.logger.debug("Cancelling resubscribe_task")
+            self.profile._resubscriber_task.cancel()
+            try:
+                self.logger.debug("_update_resubscriber_task 4")
+                await self.profile._resubscriber_task
+            except asyncio.CancelledError:
+                self.logger.debug("_update_resubscriber_task CancelledError")
+                # pass
+            except Exception as err:
+                # log any other error otherwise it fails silently
+                self.logger.debug("_update_resubscriber_task Other Error %s", err.__class__.__name__)
+                traceback_str = ''.join(traceback.format_exception(err))
+                self.logger.debug("_update_resubscriber_task Traceback %s", traceback_str)
+
+            self.profile._resubscriber_task = None
+
+        self.logger.debug("_update_resubscriber_task OK")
+    ###################################################################################
+    async def _resubscribe_all(self) -> None:
+        """Renew all subscriptions after a failed renewal."""
+        async with self.lock:
+            if not self.profile: #or self.device.profile_device.available:
+                return
+            self.logger.debug("_RESUBSCRIBE_ALL Resubscribing to %s after a failed event renewal", self.profile.name)
+            # await self.profile.async_unsubscribe_services()
+            sids = list(self.profile._subscriptions)
+            self.profile._subscriptions.clear()
+            await self._update_resubscriber_task()  # patched above
+            # self.logger.debug("_RESUBSCRIBE_ALL _update_resubscriber_task OK if zero %s ", len(self.profile._subscriptions))
+            self.logger.debug("_RESUBSCRIBE_ALL _async_unsubscribe_service %s", len(sids))
+            await asyncio.gather(*(self.profile._async_unsubscribe_service(sid) for sid in sids))
+            ###
+            self.logger.debug("_RESUBSCRIBE_ALL UNSUBSCRIBED OK %s ", len(self.profile._subscriptions))
+
+            # self.logger.debug("_RESUBSCRIBE_ALL after async_unsubscribe_services subscriptions %s", len(self.profile._subscriptions))
+            # the library marks the device unavailable on a failed renewal and never resets it
+            self.profile.device.available = True
+            self.set_available(True)  # is this duplication of line above?
+            try:
+                await self.profile.async_subscribe_services(auto_resubscribe=True)
+            except UpnpResponseError as err:
+                self.logger.debug("_RESUBSCRIBE_ALL Device rejected subscription: %r", err)
+            self.logger.debug("_RESUBSCRIBE_ALL after async_subscribe_services subscriptions %s", len(self.profile._subscriptions))
+
 
     def _handle_event(
-        self,
-        service: UpnpService,
-        state_variables: Sequence[UpnpStateVariable[Any]],
+            self,
+            service: UpnpService,
+            state_variables: Sequence[UpnpStateVariable[Any]],
     ) -> None:
         """
         Handle changed state variables value event from Linn/OpenHome Media device.
@@ -1346,16 +1420,19 @@ class OpenHomePlayer(Player):
             self.logger.debug("EVENT: %s", service.service_id)
         # self.logger.debug("Event Handler state_variables %s", state_variables)
         if not state_variables:
-            # Indicates a failure of subscription so revert to polling
-            # self.logger.debug("Event with no state variables received")
+            # Profile calls _on_event with empty state vars when resubscribing fails
+            self.logger.debug("EVENT: resubscribing failed for %s", service.service_id)
             self.force_poll = True
+            self.mass.create_task(
+                self._resubscribe_all(),
+                task_id=f"ohm_event_resubscribe_all_{self.protocol_id}",
+                abort_existing=True,
+                eager_start=True,
+            )
             return
 
-        # active_queue = self.mass.player_queues.get_active_queue(self.player_id)
-        # active_queue_id = active_queue.queue_id if active_queue else None
-        # active_queue = self.mass.playerqueues.get_active_queue(self.player_id)
-        # if active_queue is None:
-        #     return
+        # player = self.mass.players.get_player_by_protocol(self.protocol_id)
+        # active_queue = self.mass.players.get_active_queue(player) if player else None
         # active_queue_id = active_queue.queue_id
         # queue = self.mass.player_queues.get(active_queue_id)
 
@@ -1364,47 +1441,38 @@ class OpenHomePlayer(Player):
             # case ServiceId.CREDENTIALS:
             #     pass
             case ServiceId.INFO:
-                self.mass.create_task(
-                    target=self._handle_info_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_info_event_{self.player_id}",
+                self.mass.create_task(self._handle_info_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_info_event_{self.protocol_id}",
                 )
             # case ServiceId.PINS:
             #     pass
             case ServiceId.PLAYLIST:
-                self.mass.create_task(
-                    target=self._handle_playlist_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_playlist_event_{self.player_id}",
+                self.mass.create_task(self._handle_playlist_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_playlist_event_{self.protocol_id}",
                 )
             case ServiceId.PRODUCT:
-                self.mass.create_task(
-                    target=self._handle_product_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_product_event_{self.player_id}",
+                self.mass.create_task(self._handle_product_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_product_event_{self.protocol_id}",
                 )
             case ServiceId.RADIO:
-                self.mass.create_task(
-                    target=self._handle_radio_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_radio_event_{self.player_id}",
+                self.mass.create_task(self._handle_radio_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_radio_event_{self.protocol_id}",
                 )
             # case ServiceId.RECEIVER:
             #     pass
             # case ServiceId.SENDER:
             #     pass
             case ServiceId.TIME:
-                self.mass.create_task(
-                    target=self._handle_time_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_time_event_{self.player_id}",
+                self.mass.create_task(self._handle_time_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_time_event_{self.protocol_id}",
                 )
             case ServiceId.TRANSPORT:
-                self.mass.create_task(
-                    target=self._handle_transport_event(
-                        state_variables=state_variables
-                    ),
-                    # task_id=f"ohm_handle_transport_event_{self.player_id}",
+                self.mass.create_task(self._handle_transport_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_transport_event_{self.protocol_id}",
                 )
             case ServiceId.VOLUME:
-                self.mass.create_task(
-                    target=self._handle_volume_event(state_variables=state_variables),
-                    # task_id=f"ohm_handle_volume_event_{self.player_id}",
+                self.mass.create_task(self._handle_volume_event(state_variables=state_variables),
+                    # task_id=f"ohm_handle_volume_event_{self.protocol_id}",
                 )
             # case ServiceId.UPDATE:
             #     pass
@@ -1415,11 +1483,11 @@ class OpenHomePlayer(Player):
 
         self.last_seen = time.time()
 
-        # create_task does not create a duplicate
+        # debounce - create_task does not create a duplicate
         # self.mass.create_task(
         #     self._deferred_update(),
         #     # eager_start=True,
-        #     task_id=f"ohm_deferred_update_{self.player_id}",
+        #     task_id=f"ohm_deferred_update_{self.protocol_id}",
         # )
         self.update_state()
 
@@ -1434,26 +1502,25 @@ class OpenHomePlayer(Player):
             # an unavailable device is reported as such by the state update below
             with suppress(PlayerUnavailableError):
                 await self.poll()
-        prev_url = (
-            self._attr_current_media.uri if self._attr_current_media is not None else ""
-        )
-        prev_state = self.state
-        # await self.set_dynamic_attributes()
+
+        prev_url = self._attr_current_media.uri if self._attr_current_media is not None else ""
+        prev_state = self._attr_playback_state
+        await self.set_dynamic_attributes()
         current_url = (
             self._attr_current_media.uri if self._attr_current_media is not None else ""
         )
-        current_state = self.state
+        current_state = self._attr_playback_state
 
         if (prev_url != current_url) or (prev_state != current_state):
             # fetch track details on state or url change
             self.force_poll = True
+
         try:
             self.update_state()
         except KeyError, TypeError:
             # at start the update might come faster than the config is initialized
             await asyncio.sleep(2)
-
-        self.update_state()
+            self.update_state()
 
     def _set_player_features(self) -> None:
         """Set Player Features based on config values and capabilities."""
@@ -1465,8 +1532,7 @@ class OpenHomePlayer(Player):
             supported_features.add(PlayerFeature.PAUSE)
             supported_features.add(PlayerFeature.NEXT_PREVIOUS)
         if self.profile.has_product_standby:
-            pass  # TODO need to incorporate this sensibly
-            # supported_features.add(PlayerFeature.POWER)
+            supported_features.add(PlayerFeature.POWER)
         if self.profile.has_transport_seek_second_absolute:
             supported_features.add(PlayerFeature.SEEK)
         if self.profile.has_volume_mute:
